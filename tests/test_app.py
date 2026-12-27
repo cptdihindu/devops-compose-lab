@@ -1,7 +1,9 @@
 
 import os
-import pytest
+
 import psycopg
+import pytest
+
 import app as app_module
 
 
