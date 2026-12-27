@@ -1,5 +1,13 @@
 .env
+.env.*
 *.env
 .git
+.github
 __pycache__
 *.pyc
+.pytest_cache
+.venv
+tests/
+reports/
+dist/
+requirements-dev.txt
