@@ -5,16 +5,39 @@ on:
   push:
     branches:
       - main
+
+  pull_request:
+    branches:
+      - main
+
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  validate:
-    name: Validate Repository
+  test:
+    name: Automated Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:17
+
+        env:
+          POSTGRES_DB: ci_lab
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: ci-only-password
+
+        ports:
+          - 5432:5432
+
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ci_user -d ci_lab"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
 
     steps:
       - name: Checkout source code
@@ -22,16 +45,48 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify repository
-        run: |
-          echo "Checking repository..."
-          git log -1 --oneline
-          git ls-files
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
-      - name: Check build environment
+      - name: Install dependencies
         run: |
-          python3 --version
-          docker --version
+          python -m pip install -r requirements-dev.txt
 
-      - name: Complete validation
-        run: echo "Repository validation successful!"
+      - name: Run automated tests
+        env:
+          DB_HOST: 127.0.0.1
+          DB_NAME: ci_lab
+          DB_USER: ci_user
+          DB_PASSWORD: ci-only-password
+        run: |
+          python -m pytest -v --junitxml=reports/junit.xml
+
+      - name: Upload test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: test-results
+          path: reports/junit.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Package application source
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz \
+            --output=dist/flask-source.tar.gz \
+            HEAD app.py requirements.txt Dockerfile compose.yaml .dockerignore
+
+      - name: Upload application artifact
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: flask-source-${{ github.sha }}
+          path: dist/flask-source.tar.gz
+          retention-days: 7
+          if-no-files-found: error
