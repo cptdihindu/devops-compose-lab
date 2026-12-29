@@ -1,0 +1,92 @@
+name: Reusable Deployment Workflow
+
+on:
+  workflow_call:
+    inputs:
+      target_environment:
+        required: true
+        type: string
+      image_ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.target_environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    environment: ${{ inputs.target_environment }}
+
+    env:
+      DEPLOY_IMAGE: ${{ inputs.image_ref }}
+      COMPOSE_PROJECT_NAME: cd-${{ inputs.target_environment }}
+      POSTGRES_DB: deployment_lab
+      POSTGRES_USER: deployment_user
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare deployment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$DEPLOY_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]]; then
+            echo "An immutable image reference is required."
+            exit 1
+          fi
+
+          PASSWORD=$(openssl rand -hex 24)
+
+          echo "::add-mask::$PASSWORD"
+          echo "POSTGRES_PASSWORD=$PASSWORD" >> "$GITHUB_ENV"
+
+          echo "Deploying image: $DEPLOY_IMAGE"
+
+      - name: Deploy application
+        run: |
+          docker compose -f compose.deploy.yaml up \
+            -d \
+            --no-build \
+            --pull always \
+            --wait \
+            --wait-timeout 120
+
+      - name: Verify deployment health
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ADDRESS=$(docker compose -f compose.deploy.yaml port web 5000)
+
+          RESPONSE=$(curl --fail --silent --show-error \
+            --max-time 10 \
+            "http://$ADDRESS/health")
+
+          echo "$RESPONSE"
+
+          echo "$RESPONSE" | jq -e '.status == "healthy"'
+
+          echo "Deployment health verification passed."
+
+      - name: Collect logs on failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          docker compose -f compose.deploy.yaml logs --tail=100
+
+      - name: Clean up lab deployment
+        if: always()
+        run: |
+          if [ -f compose.deploy.yaml ] && [ -n "${POSTGRES_PASSWORD:-}" ]; then
+            docker compose -f compose.deploy.yaml down \
+              --volumes \
+              --remove-orphans
+          fi
