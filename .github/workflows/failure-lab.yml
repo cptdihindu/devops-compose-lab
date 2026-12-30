@@ -1,0 +1,93 @@
+name: Deployment Failure Lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: "Simulate a database outage"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  failure-lab:
+    name: Failure Simulation and Diagnostics
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      DEPLOY_IMAGE: cptdihindu/devops-compose-web@sha256:f6912a96cb870049c2a154cd6fa73c3882396ad743448c67293bff1422986d78
+      COMPOSE_PROJECT_NAME: failure-lab
+      POSTGRES_DB: failure_lab
+      POSTGRES_USER: failure_user
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PASSWORD=$(openssl rand -hex 24)
+
+          echo "::add-mask::$PASSWORD"
+          echo "POSTGRES_PASSWORD=$PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Start healthy application
+        run: |
+          docker compose -f compose.deploy.yaml up \
+            -d \
+            --no-build \
+            --wait \
+            --wait-timeout 120
+
+      - name: Verify initial health
+        run: |
+          ADDRESS=$(docker compose -f compose.deploy.yaml port web 5000)
+
+          curl --fail --silent --show-error \
+            --max-time 10 \
+            "http://$ADDRESS/health"
+
+      - name: Simulate database outage
+        if: ${{ inputs.simulate_failure }}
+        run: |
+          docker compose -f compose.deploy.yaml stop db
+
+      - name: Verify application health
+        run: |
+          ADDRESS=$(docker compose -f compose.deploy.yaml port web 5000)
+
+          curl --fail-with-body --silent --show-error \
+            --max-time 15 \
+            --write-out '\nHTTP %{http_code}\n' \
+            "http://$ADDRESS/health"
+
+      - name: Collect diagnostic information
+        if: failure()
+        continue-on-error: true
+        run: |
+          docker compose -f compose.deploy.yaml ps -a
+          docker compose -f compose.deploy.yaml logs --tail=100
+
+      - name: Write failure summary
+        if: failure()
+        run: |
+          echo "## Deployment failure detected" >> "$GITHUB_STEP_SUMMARY"
+          echo "Inspect the failed health check and container logs." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up lab
+        if: always()
+        run: |
+          if [ -f compose.deploy.yaml ] && [ -n "${POSTGRES_PASSWORD:-}" ]; then
+            docker compose -f compose.deploy.yaml down \
+              --volumes \
+              --remove-orphans
+          fi
